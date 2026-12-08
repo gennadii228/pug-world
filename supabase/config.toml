@@ -1,0 +1,5 @@
+# Telegram Mini App authenticates to this function with signed initData.
+# Supabase gateway JWT validation is not the app's auth mechanism; the Edge
+# Function itself MUST verify TELEGRAM_BOT_TOKEN HMAC on every request.
+[functions.pug-world-api]
+verify_jwt = false

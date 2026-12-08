@@ -29,7 +29,7 @@ insert into public.pug_world_business_catalog (business_id, slug, name, price, b
  (9,'bookshop','Книжный магазин',2200,360),
  (10,'cinema','Кинотеатр',6500,1100),
  (11,'fitness-club','Фитнес-клуб',15000,2600),
- (12,'pet-shop','Зоомагаз��н',32000,5200),
+ (12,'pet-shop','Зоомагазин',32000,5200),
  (13,'taxi-fleet','Такси-парк',80000,13000),
  (14,'art-gallery','Арт-галерея',180000,30000),
  (15,'pizzeria','Пиццерия',420000,72000),
@@ -45,9 +45,24 @@ create table if not exists public.pug_world_players (
   telegram_id bigint primary key check (telegram_id > 0),
   balance numeric(30,0) not null default 500 check (balance >= 0),
   last_accrued_at timestamptz not null default now(),
+  next_payout_at timestamptz not null default (now() + interval '2 hours'),
+  pending_income numeric(30,8) not null default 0 check (pending_income >= 0),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+-- Upgrade installations created by the first 3.2 migration without dropping data.
+alter table public.pug_world_players
+  add column if not exists next_payout_at timestamptz;
+alter table public.pug_world_players
+  add column if not exists pending_income numeric(30,8) not null default 0;
+update public.pug_world_players
+  set next_payout_at = last_accrued_at + interval '2 hours'
+  where next_payout_at is null;
+alter table public.pug_world_players
+  alter column next_payout_at set default (now() + interval '2 hours');
+alter table public.pug_world_players
+  alter column next_payout_at set not null;
 
 create table if not exists public.pug_world_player_businesses (
   telegram_id bigint not null references public.pug_world_players(telegram_id) on delete cascade,
@@ -108,17 +123,22 @@ create or replace function public.pug_world_execute(
 ) returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = pg_catalog, public
 as $function$
 declare
   v_player public.pug_world_players%rowtype;
   v_catalog public.pug_world_business_catalog%rowtype;
   v_cached public.pug_world_requests%rowtype;
-  v_now timestamptz := clock_timestamp();
-  v_periods bigint := 0;
-  v_income numeric(30,0) := 100;
-  v_accrual numeric(30,0) := 0;
-  v_cost numeric(30,0) := 0;
+  v_now timestamptz;
+  v_elapsed_seconds numeric := 0;
+  v_to_boundary_seconds numeric := 0;
+  v_remaining_seconds numeric := 0;
+  v_full_periods bigint := 0;
+  v_next_payout_at timestamptz;
+  v_pending_income numeric := 0;
+  v_income numeric := 100;
+  v_accrual numeric := 0;
+  v_cost numeric := 0;
   v_balance numeric(30,0);
   v_level integer := 1;
   v_owned_count integer := 0;
@@ -130,7 +150,7 @@ begin
   if p_telegram_id is null or p_telegram_id <= 0 then
     raise exception 'invalid_player' using errcode = '22023';
   end if;
-  if p_action not in ('get_player','buy_business','upgrade_business') then
+  if p_action is null or p_action not in ('get_player','buy_business','upgrade_business') then
     raise exception 'invalid_action' using errcode = '22023';
   end if;
   v_is_mutation := p_action in ('buy_business','upgrade_business');
@@ -147,6 +167,10 @@ begin
   select * into v_player from public.pug_world_players
     where telegram_id = p_telegram_id for update;
 
+  -- Capture time only after the row lock: concurrent calls cannot calculate an
+  -- earlier timestamp and accidentally skip/duplicate an accrual interval.
+  v_now := clock_timestamp();
+
   -- The player-row lock serializes all this player's mutations. Check replay
   -- after taking it so a concurrent duplicate sees the committed original result.
   if v_is_mutation then
@@ -160,25 +184,53 @@ begin
     end if;
   end if;
 
-  -- Credit every complete two-hour interval, including time spent offline.
-  -- The remainder stays in last_accrued_at; no earned interval expires.
-  select coalesce(sum(c.base_income * (1 + b.level * 0.45)), 0)
+  -- Server-side whole-coin rounding is per business per payout period:
+  -- base_income * (100% + 45% per upgrade level), rounded to the nearest coin
+  -- (PostgreSQL numeric round: ties away from zero), then summed with base 100.
+  select coalesce(sum(round(c.base_income * (100 + 45 * b.level)::numeric / 100, 0)), 0)
     into v_income
     from public.pug_world_player_businesses b
     join public.pug_world_business_catalog c using (business_id)
     where b.telegram_id = p_telegram_id and c.active;
   v_income := v_income + 100;
-  v_periods := greatest(0, floor(extract(epoch from (v_now - v_player.last_accrued_at)) / 7200)::bigint);
-  if v_periods > 0 then
-    v_accrual := v_periods * v_income;
-    update public.pug_world_players
-      set balance = balance + v_accrual,
-          last_accrued_at = last_accrued_at + (v_periods * interval '2 hours'),
-          updated_at = v_now
-      where telegram_id = p_telegram_id returning * into v_player;
+
+  -- Accrue the old portfolio up to this transaction's locked-row timestamp.
+  -- pending_income preserves fractional progress inside the active 2-hour cycle.
+  -- This avoids granting a newly bought/upgraded business income retroactively:
+  -- its higher rate applies only to time after this mutation.
+  v_elapsed_seconds := greatest(0::numeric, extract(epoch from (v_now - v_player.last_accrued_at)));
+  v_to_boundary_seconds := greatest(0::numeric, extract(epoch from (v_player.next_payout_at - v_player.last_accrued_at)));
+  v_pending_income := v_player.pending_income;
+  v_next_payout_at := v_player.next_payout_at;
+
+  if v_elapsed_seconds >= v_to_boundary_seconds then
+    v_pending_income := v_pending_income + v_income * v_to_boundary_seconds / 7200;
+    v_accrual := round(v_pending_income, 0);
+    v_pending_income := 0;
+    v_remaining_seconds := v_elapsed_seconds - v_to_boundary_seconds;
+    v_full_periods := floor(v_remaining_seconds / 7200)::bigint;
+    if v_full_periods > 0 then
+      v_accrual := v_accrual + v_full_periods * v_income;
+    end if;
+    v_remaining_seconds := v_remaining_seconds - v_full_periods * 7200;
+    v_pending_income := v_income * v_remaining_seconds / 7200;
+    v_next_payout_at := v_next_payout_at + ((1 + v_full_periods) * interval '2 hours');
+  else
+    v_pending_income := v_pending_income + v_income * v_elapsed_seconds / 7200;
+  end if;
+
+  update public.pug_world_players
+    set balance = balance + v_accrual,
+        last_accrued_at = v_now,
+        next_payout_at = v_next_payout_at,
+        pending_income = v_pending_income,
+        updated_at = v_now
+    where telegram_id = p_telegram_id returning * into v_player;
+  if v_accrual > 0 then
     insert into public.pug_world_ledger(telegram_id,event_type,delta,balance_after,details)
       values (p_telegram_id,'offline_income',v_accrual,v_player.balance,
-        jsonb_build_object('periods',v_periods,'income_per_period',v_income));
+        jsonb_build_object('amount',v_accrual,'income_per_period_before_operation',v_income,
+          'next_payout_at',v_next_payout_at));
   end if;
 
   if p_action = 'buy_business' then
@@ -218,7 +270,7 @@ begin
         if v_level >= 10 then
           v_result := jsonb_build_object('ok',false,'code','max_level','message','Достигнут максимальный уровень');
         else
-          v_cost := round(v_catalog.price * power(1.72::numeric, v_level + 1));
+          v_cost := round(v_catalog.price * power(1.72::numeric, v_level + 1), 0);
           if v_player.balance < v_cost then
             v_result := jsonb_build_object('ok',false,'code','insufficient_funds','message','Недостаточно монет');
           else
@@ -246,7 +298,7 @@ begin
   select coalesce(jsonb_agg(jsonb_build_object('business_id',business_id,'level',level)
       order by business_id),'[]'::jsonb)
     into v_businesses from public.pug_world_player_businesses where telegram_id=p_telegram_id;
-  select coalesce(sum(c.base_income*(1+b.level*0.45)),0)+100 into v_income
+  select coalesce(sum(round(c.base_income*(100+45*b.level)::numeric/100,0)),0)+100 into v_income
     from public.pug_world_player_businesses b
     join public.pug_world_business_catalog c using (business_id)
     where b.telegram_id=p_telegram_id and c.active;
@@ -254,6 +306,7 @@ begin
   v_result := v_result || jsonb_build_object(
     'player',jsonb_build_object('telegram_id',p_telegram_id,'balance',v_player.balance,
       'level',v_level,'income_per_period',v_income,'last_accrued_at',v_player.last_accrued_at,
+      'next_payout_at',v_player.next_payout_at,'pending_income',v_player.pending_income,
       'businesses',v_businesses),
     'server_time',v_now);
   if v_is_mutation then
@@ -264,7 +317,11 @@ begin
 end;
 $function$;
 
-revoke all on function public.pug_world_execute(bigint,text,integer,uuid) from public, anon, authenticated;
+-- SECURITY DEFINER: pin resolution to trusted schemas, keep ownership with postgres,
+-- and expose execution only to the server's service_role (never browser roles).
+alter function public.pug_world_execute(bigint,text,integer,uuid) owner to postgres;
+revoke all on function public.pug_world_execute(bigint,text,integer,uuid)
+  from public, anon, authenticated, service_role;
 grant execute on function public.pug_world_execute(bigint,text,integer,uuid) to service_role;
 
 commit;
